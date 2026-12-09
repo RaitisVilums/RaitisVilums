@@ -18,5 +18,4 @@
 ## _Github Stats:_
 
 #
-
-![Anurag's GitHub stats](https://github-readme-stats.vercel.app/api?username=RaitisVilums&show_icons=true&theme=radical)
+![Activity Graph](https://github-readme-activity-graph.vercel.app/graph?username=RaitisVilums&theme=github-dark)
