@@ -31,7 +31,7 @@ jobs:
         run: node scripts/generate.mjs
         env:
           GH_LOGIN: ${{ github.repository_owner }}
-          STATS_TOKEN: ${{ secrets.STATS_TOKEN }}
+          STATS_TOKEN: ${{ secrets.STATS_TOKEN || secrets.REPO_SECRET }}
 
       - name: Commit cards
         run: |
