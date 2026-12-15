@@ -42,14 +42,19 @@ const eyebrow = (label, updated) =>
 const waiting = (height, label) =>
   svg(height, eyebrow(label) + text(32, 84, 'Waiting for the first run of the stats workflow.', { size: 15, fill: C.muted }))
 
-async function graphql(query, variables) {
+async function graphql(query, variables, attempt = 1) {
   const res = await fetch('https://api.github.com/graphql', {
     method: 'POST',
     headers: { Authorization: `bearer ${TOKEN}`, 'Content-Type': 'application/json', 'User-Agent': 'profile-stats' },
     body: JSON.stringify({ query, variables }),
   })
-  const json = await res.json()
-  if (!res.ok || json.errors) throw new Error(JSON.stringify(json.errors || json))
+  if (res.status >= 500 && attempt < 4) {
+    await new Promise((r) => setTimeout(r, attempt * 2000))
+    return graphql(query, variables, attempt + 1)
+  }
+  const body = await res.text()
+  const json = body.startsWith('{') ? JSON.parse(body) : null
+  if (!res.ok || !json || json.errors) throw new Error(`GitHub API ${res.status}: ${json ? JSON.stringify(json.errors || json) : body.slice(0, 200)}`)
   return json.data
 }
 
@@ -71,7 +76,7 @@ async function fetchRepositories(userId) {
     const data = await graphql(
       `query($login: String!, $cursor: String, $since: GitTimestamp!, $userId: ID!) {
         user(login: $login) {
-          repositories(first: 100, after: $cursor, isFork: false, ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
+          repositories(first: 20, after: $cursor, isFork: false, ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
             pageInfo { hasNextPage endCursor }
             nodes {
               name
@@ -157,7 +162,8 @@ function buildCalendar(dates) {
 async function fetchContributions(repos, userId) {
   const since = dayKey(SINCE.toISOString())
   const active = repos.filter((r) => r.defaultBranchRef?.target?.history?.totalCount > 0)
-  const commitDates = (await Promise.all(active.map((r) => fetchCommitDates(r, userId)))).flat()
+  const commitDates = []
+  for (const r of active) commitDates.push(...(await fetchCommitDates(r, userId)))
   const prs = await searchPullRequests(`is:pr author:${LOGIN} created:>=${since}`)
   const reviews = await searchPullRequests(`is:pr reviewed-by:${LOGIN} -author:${LOGIN} updated:>=${since}`)
   const total = commitDates.length + prs.total + reviews.total
