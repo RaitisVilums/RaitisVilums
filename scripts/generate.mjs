@@ -53,53 +53,120 @@ async function graphql(query, variables) {
   return json.data
 }
 
-async function fetchContributions() {
-  const to = new Date()
-  const from = new Date(to.getTime() - 365 * 24 * 3600 * 1000)
-  const data = await graphql(
-    `query($login: String!, $from: DateTime!, $to: DateTime!) {
-      user(login: $login) {
-        contributionsCollection(from: $from, to: $to) {
-          totalCommitContributions
-          totalPullRequestContributions
-          totalPullRequestReviewContributions
-          totalIssueContributions
-          restrictedContributionsCount
-          contributionCalendar {
-            totalContributions
-            weeks { contributionDays { date contributionCount } }
-          }
-        }
-      }
-    }`,
-    { login: LOGIN, from: from.toISOString(), to: to.toISOString() },
-  )
-  return data.user.contributionsCollection
+// GitHub's contributionsCollection hides private work from fine-grained tokens,
+// so contributions are counted from each repository the token can read.
+const DAY = 24 * 3600 * 1000
+const SINCE = new Date(Date.now() - 365 * DAY)
+const dayKey = (iso) => iso.slice(0, 10)
+
+async function fetchUserId() {
+  const data = await graphql(`query($login: String!) { user(login: $login) { id } }`, { login: LOGIN })
+  return data.user.id
 }
 
-async function fetchRepositories() {
+async function fetchRepositories(userId) {
   const repos = []
   let cursor = null
   do {
     const data = await graphql(
-      `query($login: String!, $cursor: String) {
+      `query($login: String!, $cursor: String, $since: GitTimestamp!, $userId: ID!) {
         user(login: $login) {
           repositories(first: 100, after: $cursor, isFork: false, ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
             pageInfo { hasNextPage endCursor }
             nodes {
+              name
+              owner { login }
               isPrivate
               languages(first: 20, orderBy: { field: SIZE, direction: DESC }) { edges { size node { name } } }
+              defaultBranchRef { target { ... on Commit { history(since: $since, author: { id: $userId }) { totalCount } } } }
             }
           }
         }
       }`,
-      { login: LOGIN, cursor },
+      { login: LOGIN, cursor, since: SINCE.toISOString(), userId },
     )
     const page = data.user.repositories
     repos.push(...page.nodes)
     cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null
   } while (cursor)
   return repos
+}
+
+async function fetchCommitDates(repo, userId) {
+  const dates = []
+  let cursor = null
+  do {
+    const data = await graphql(
+      `query($owner: String!, $name: String!, $cursor: String, $since: GitTimestamp!, $userId: ID!) {
+        repository(owner: $owner, name: $name) {
+          defaultBranchRef { target { ... on Commit {
+            history(first: 100, after: $cursor, since: $since, author: { id: $userId }) {
+              pageInfo { hasNextPage endCursor }
+              nodes { committedDate }
+            }
+          } } }
+        }
+      }`,
+      { owner: repo.owner.login, name: repo.name, cursor, since: SINCE.toISOString(), userId },
+    )
+    const history = data.repository.defaultBranchRef.target.history
+    dates.push(...history.nodes.map((n) => n.committedDate))
+    cursor = history.pageInfo.hasNextPage ? history.pageInfo.endCursor : null
+  } while (cursor)
+  return dates
+}
+
+async function searchPullRequests(query) {
+  const dates = []
+  let total = 0
+  let cursor = null
+  do {
+    const data = await graphql(
+      `query($q: String!, $cursor: String) {
+        search(type: ISSUE, query: $q, first: 100, after: $cursor) {
+          issueCount
+          pageInfo { hasNextPage endCursor }
+          nodes { ... on PullRequest { createdAt } }
+        }
+      }`,
+      { q: query, cursor },
+    )
+    total = data.search.issueCount
+    dates.push(...data.search.nodes.map((n) => n.createdAt).filter(Boolean))
+    cursor = data.search.pageInfo.hasNextPage ? data.search.pageInfo.endCursor : null
+  } while (cursor)
+  return { total, dates }
+}
+
+function buildCalendar(dates) {
+  const counts = new Map()
+  for (const d of dates) counts.set(dayKey(d), (counts.get(dayKey(d)) || 0) + 1)
+  const today = new Date(`${dayKey(new Date().toISOString())}T00:00:00Z`)
+  const start = new Date(today.getTime() - 364 * DAY)
+  start.setUTCDate(start.getUTCDate() - start.getUTCDay())
+  const weeks = []
+  for (let t = start.getTime(); t <= today.getTime(); t += DAY) {
+    const date = new Date(t)
+    if (date.getUTCDay() === 0) weeks.push({ contributionDays: [] })
+    const key = dayKey(date.toISOString())
+    weeks.at(-1).contributionDays.push({ date: key, contributionCount: counts.get(key) || 0 })
+  }
+  return weeks
+}
+
+async function fetchContributions(repos, userId) {
+  const since = dayKey(SINCE.toISOString())
+  const active = repos.filter((r) => r.defaultBranchRef?.target?.history?.totalCount > 0)
+  const commitDates = (await Promise.all(active.map((r) => fetchCommitDates(r, userId)))).flat()
+  const prs = await searchPullRequests(`is:pr author:${LOGIN} created:>=${since}`)
+  const reviews = await searchPullRequests(`is:pr reviewed-by:${LOGIN} -author:${LOGIN} updated:>=${since}`)
+  const total = commitDates.length + prs.total + reviews.total
+  return {
+    totalCommitContributions: commitDates.length,
+    totalPullRequestContributions: prs.total,
+    totalPullRequestReviewContributions: reviews.total,
+    contributionCalendar: { totalContributions: total, weeks: buildCalendar([...commitDates, ...prs.dates]) },
+  }
 }
 
 function streaks(days) {
@@ -289,7 +356,9 @@ async function main() {
     return
   }
 
-  const [contributions, repos] = await Promise.all([fetchContributions(), fetchRepositories()])
+  const userId = await fetchUserId()
+  const repos = await fetchRepositories(userId)
+  const contributions = await fetchContributions(repos, userId)
   const updated = new Date().toISOString().slice(0, 10)
   await writeFile('stats/overview.svg', overviewCard(contributions, repos, updated))
   await writeFile('stats/languages.svg', languagesCard(repos, updated))
